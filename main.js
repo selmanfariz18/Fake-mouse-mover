@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, globalShortcut, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, globalShortcut, Notification, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { execSync } = require('child_process');
@@ -6,6 +6,7 @@ const os = require('os');
 
 let mainWindow;
 let moveInterval = null;
+let powerBlockerId = null;
 let lastX = 960;
 let lastY = 540;
 
@@ -141,6 +142,11 @@ function moveMouse() {
 function startMoving() {
     console.log('▶ startMoving called');
     if (moveInterval) return;
+    // Cursor moves via SetCursorPos don't reset the OS idle timer, so keep the
+    // system (and display, needed on Modern Standby laptops) awake explicitly.
+    if (powerBlockerId === null) {
+        powerBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+    }
     moveMouse();
     moveInterval = setInterval(moveMouse, 10000);
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -152,6 +158,10 @@ function stopMoving() {
     if (moveInterval) {
         clearInterval(moveInterval);
         moveInterval = null;
+    }
+    if (powerBlockerId !== null) {
+        powerSaveBlocker.stop(powerBlockerId);
+        powerBlockerId = null;
     }
     // Check window exists and is not destroyed before sending
     if (mainWindow && !mainWindow.isDestroyed()) {

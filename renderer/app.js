@@ -45,22 +45,22 @@ document.addEventListener('keydown', (e) => {
 });
 
 // Listen for status updates from main process
-window.mouseAPI.onStatus((status) => {
-    const running = status === 'running';
-    mouseDot.classList.toggle('on', running);
+window.mouseAPI.onStatus(({ state, secondsLeft }) => {
+    const stopped = state === 'stopped';
+    const waiting = state === 'countdown' || state === 'paused';
+    mouseDot.classList.toggle('on', state === 'running');
+    mouseDot.classList.toggle('paused', waiting);
 
-    if (running) {
-        statusBadge.textContent = '● RUNNING';
-        statusBadge.className = 'status-badge running';
-        startBtn.disabled = true;
-        stopBtn.disabled = false;
-    } else {
-        statusBadge.textContent = '● STOPPED';
-        statusBadge.className = 'status-badge stopped';
-        startBtn.disabled = false;
-        stopBtn.disabled = true;
-        coords.textContent = '—';
-    }
+    statusBadge.textContent = {
+        countdown: `● STARTING IN ${secondsLeft}s`,
+        running: '● RUNNING',
+        paused: `● PAUSED – RESUMES IN ${secondsLeft}s`,
+        stopped: '● STOPPED',
+    }[state];
+    statusBadge.className = `status-badge ${waiting ? 'paused' : state}`;
+    startBtn.disabled = !stopped;
+    stopBtn.disabled = stopped;
+    if (stopped) coords.textContent = '—';
 });
 
 // Show last moved coordinates

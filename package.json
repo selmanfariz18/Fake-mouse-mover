@@ -25,6 +25,7 @@
         },
         "files": [
             "main.js",
+            "mover.js",
             "preload.js",
             "renderer/**/*",
             "package.json"

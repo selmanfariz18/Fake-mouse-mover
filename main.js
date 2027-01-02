@@ -1,11 +1,11 @@
-const { app, BrowserWindow, ipcMain, globalShortcut, Notification, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, ipcMain, globalShortcut, Notification, powerSaveBlocker, powerMonitor, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { execSync } = require('child_process');
+const { execSync, execFile } = require('child_process');
 const os = require('os');
+const { createMover } = require('./mover');
 
 let mainWindow;
-let moveInterval = null;
 let powerBlockerId = null;
 let lastX = 960;
 let lastY = 540;
@@ -82,90 +82,109 @@ function getCurrentMousePos() {
     return { x: lastX, y: lastY };
 }
 
-// Move mouse
-function moveMouse() {
+// Time since the last real input, or null if this desktop can't tell us.
+function getGnomeIdleMs() {
+    return new Promise((resolve) => {
+        execFile('gdbus', [
+            'call', '--session',
+            '--dest', 'org.gnome.Mutter.IdleMonitor',
+            '--object-path', '/org/gnome/Mutter/IdleMonitor/Core',
+            '--method', 'org.gnome.Mutter.IdleMonitor.GetIdletime',
+        ], { timeout: 1000 }, (err, stdout) => {
+            const match = !err && stdout.match(/uint64 (\d+)/);
+            resolve(match ? parseInt(match[1]) : null);
+        });
+    });
+}
+
+async function getIdle() {
+    if (os.platform() === 'linux') {
+        const ms = await getGnomeIdleMs();
+        if (ms !== null) return { ms, slackMs: 200 };
+        // Electron always reports 0 on Wayland, which would pause us forever.
+        if (process.env.WAYLAND_DISPLAY) return null;
+    }
+    // Whole seconds only, hence the larger slack.
+    return { ms: powerMonitor.getSystemIdleTime() * 1000, slackMs: 1200 };
+}
+
+function setMousePos(x, y) {
+    if (os.platform() === 'win32') {
+        execSync(
+            `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x}, ${y})`,
+            { shell: 'powershell.exe' }
+        );
+    } else if (os.platform() === 'darwin') {
+        execSync(`cliclick m:${x},${y}`);
+    } else {
+        // --sync waits for the cursor to move, so it would hang if already there.
+        execSync(`xdotool mousemove --sync ${x} ${y}`, { timeout: 2000 });
+    }
+}
+
+// Move to a random nearby spot; returns the position to go back to.
+function moveAway() {
     try {
-        const current = getCurrentMousePos();
-        const origin = { x: current.x, y: current.y };
+        const origin = getCurrentMousePos();
 
         const distance = MIN_MOVE + Math.floor(Math.random() * (MAX_MOVE - MIN_MOVE));
         const angle = Math.random() * 2 * Math.PI;
 
-        let newX = Math.round(current.x + distance * Math.cos(angle));
-        let newY = Math.round(current.y + distance * Math.sin(angle));
+        let newX = Math.round(origin.x + distance * Math.cos(angle));
+        let newY = Math.round(origin.y + distance * Math.sin(angle));
 
         newX = Math.max(50, Math.min(SCREEN_WIDTH - 50, newX));
         newY = Math.max(50, Math.min(SCREEN_HEIGHT - 50, newY));
 
-        console.log(`🖱️ ${current.x},${current.y} → ${newX},${newY} (${distance}px)`);
-
-        // Move to new position
-        if (os.platform() === 'win32') {
-            execSync(
-                `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${newX}, ${newY})`,
-                { shell: 'powershell.exe' }
-            );
-        } else if (os.platform() === 'darwin') {
-            execSync(`cliclick m:${newX},${newY}`);
-        } else {
-            execSync(`xdotool mousemove --sync ${newX} ${newY}`);
-        }
-
-        // Return to origin after 1 second
-        setTimeout(() => {
-            try {
-                if (os.platform() === 'win32') {
-                    execSync(
-                        `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${origin.x}, ${origin.y})`,
-                        { shell: 'powershell.exe' }
-                    );
-                } else if (os.platform() === 'darwin') {
-                    execSync(`cliclick m:${origin.x},${origin.y}`);
-                } else {
-                    execSync(`xdotool mousemove --sync ${origin.x} ${origin.y}`);
-                }
-                console.log(`↩️ Returned to ${origin.x},${origin.y}`);
-            } catch (e) {
-                console.error('↩️ Return failed:', e.message);
-            }
-        }, 1000);
+        console.log(`🖱️ ${origin.x},${origin.y} → ${newX},${newY} (${distance}px)`);
+        setMousePos(newX, newY);
 
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('mouse-moved', { x: newX, y: newY });
         }
-
+        return origin;
     } catch (err) {
         console.error('❌ Move failed:', err.message);
+        return null;
     }
 }
 
+function moveBack(origin) {
+    try {
+        setMousePos(origin.x, origin.y);
+        console.log(`↩️ Returned to ${origin.x},${origin.y}`);
+    } catch (e) {
+        console.error('↩️ Return failed:', e.message);
+    }
+}
+
+const mover = createMover({
+    getIdle,
+    getCursor: () => screen.getCursorScreenPoint(),
+    moveAway,
+    moveBack,
+    onState: (state, secondsLeft) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('status-update', { state, secondsLeft });
+        }
+    },
+});
+
 function startMoving() {
     console.log('▶ startMoving called');
-    if (moveInterval) return;
     // Cursor moves via SetCursorPos don't reset the OS idle timer, so keep the
     // system (and display, needed on Modern Standby laptops) awake explicitly.
     if (powerBlockerId === null) {
         powerBlockerId = powerSaveBlocker.start('prevent-display-sleep');
     }
-    moveMouse();
-    moveInterval = setInterval(moveMouse, 10000);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('status-update', 'running');
-    }
+    mover.start();
 }
 
 function stopMoving() {
-    if (moveInterval) {
-        clearInterval(moveInterval);
-        moveInterval = null;
-    }
+    mover.stop();
     if (powerBlockerId !== null) {
         powerSaveBlocker.stop(powerBlockerId);
         powerBlockerId = null;
-    }
-    // Check window exists and is not destroyed before sending
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('status-update', 'stopped');
     }
 }
 
